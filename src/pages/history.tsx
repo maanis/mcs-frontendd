@@ -25,7 +25,8 @@ type SortOption = "newest" | "oldest" | "amount-desc" | "amount-asc";
 const PAGE_SIZE = 6;
 
 export default function HistoryPage() {
-  const { claims } = useMCS();
+  const { claims, auth } = useMCS();
+  const level = auth?.approverLevel ?? null;
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<HistoryFilter>("all");
   const [sort, setSort] = useState<SortOption>("newest");
@@ -35,9 +36,10 @@ export default function HistoryPage() {
     setPage(1);
   }, [query, filter, sort]);
 
+  // claims this approver level has already decided (approved -> moved on, or rejected)
   const allDecided = useMemo(
-    () => claims.filter((c) => c.status !== "Pending"),
-    [claims],
+    () => claims.filter((c) => c.approvals.some((a) => a.level === level)),
+    [claims, level],
   );
 
   const stats = useMemo(() => {
@@ -109,7 +111,7 @@ export default function HistoryPage() {
   return (
     <AppShell
       title="History"
-      description="Archive of approved and rejected motor claims."
+      description="Claims you have approved or rejected at your level."
     >
       <div className="space-y-4">
         {/* Decision Summary Strip */}

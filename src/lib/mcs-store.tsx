@@ -1,178 +1,172 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo } from "react";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 
-import {
-  createSeedClaims,
-  DEFAULT_LIMITS,
-  requiredApprovalCount,
-  type AppRole,
-  type ApprovalLimits,
-  type ApprovalRecord,
-  type Claim,
-  type ClaimDocument,
-  type ClaimFormValues,
-} from "@/lib/mcs-model";
+import { useLogoutMutation } from "@/lib/api/auth";
+import { useAdminClaimsQuery, useApproverClaimsQuery, useDecisionMutation, useMyClaimsQuery } from "@/lib/api/claims";
+import { ApiError, tokenStorage } from "@/lib/api/client";
+import type { AuthSession, Claim } from "@/lib/mcs-model";
 
-const CLAIMS_KEY = "mcs-claims-v1";
-const SESSION_KEY = "mcs-session-v1";
-const LIMITS_KEY = "mcs-limits-v1";
+/**
+ * ALL app state lives in the TanStack Query cache - there is no Context / Redux / Zustand.
+ *
+ *   ["session"]                              logged-in user      (saved in localStorage, kept forever in cache)
+ *   ["theme"]                                light / dark        (saved in localStorage)
+ *   ["claims", "mine"]                       USER      GET /api/claims/my
+ *   ["claims", "approver", "pending"|"history"]  APPROVER  GET /api/approver/claims?view=
+ *   ["claims", "admin"]                      ADMIN     GET /api/admin/claims
+ *   ["admin", "users"] / ["admin", "approvers"]  ADMIN lists
+ *
+ * After a change (raise claim, approve / reject, register user) the matching keys are invalidated,
+ * so the lists refetch automatically. Same key = same cache = one request, shared by every screen.
+ */
+
+const SESSION_KEY = "mcs-session-v2";
 const THEME_KEY = "mcs-theme-v1";
+export const sessionQueryKey = ["session"] as const;
+export const themeQueryKey = ["theme"] as const;
 
-export type AuthSession = { email: string; role: AppRole };
+export type { AuthSession };
 export type ThemeMode = "light" | "dark";
-type NewClaimDocument = ClaimDocument & { file?: File };
 
-type MCSContextValue = {
-  ready: boolean;
-  claims: Claim[];
-  limits: ApprovalLimits;
-  auth: AuthSession | null;
-  theme: ThemeMode;
-  weatherCity: string;
-  setWeatherCity: (city: string) => void;
-  setTheme: (theme: ThemeMode) => void;
-  signIn: (session: AuthSession) => void;
-  signOut: () => void;
-  switchRole: () => void;
-  addClaim: (values: ClaimFormValues, documents: NewClaimDocument[]) => Claim;
-  decideClaim: (claimId: string, action: "approved" | "rejected", remarks: string) => void;
-  updateLimits: (limits: ApprovalLimits) => void;
-  getClaim: (claimId: string) => Claim | undefined;
-  importClaims: (rows: Array<{ values: ClaimFormValues; documents?: NewClaimDocument[] }>) => string[];
-};
+// ---------------- session ----------------
 
-const MCSContext = createContext<MCSContextValue | null>(null);
-
-function readJSON<T>(key: string, fallback: T): T {
+function readStoredSession(): AuthSession | null {
   try {
-    const value = window.localStorage.getItem(key);
-    return value ? (JSON.parse(value) as T) : fallback;
+    if (!tokenStorage.get()) return null; // no token = not logged in
+    const raw = window.localStorage.getItem(SESSION_KEY);
+    return raw ? (JSON.parse(raw) as AuthSession) : null;
   } catch {
-    return fallback;
+    return null;
   }
 }
 
-export function MCSProvider({ children }: { children: ReactNode }) {
-  const [claims, setClaims] = useState<Claim[]>([]);
-  const [limits, setLimits] = useState<ApprovalLimits>(DEFAULT_LIMITS);
-  const [auth, setAuth] = useState<AuthSession | null>(null);
-  const [theme, setThemeState] = useState<ThemeMode>("light");
-  const [weatherCity, setWeatherCity] = useState("Pune");
-  const [ready, setReady] = useState(false);
-
-  useEffect(() => {
-    setClaims(readJSON<Claim[]>(CLAIMS_KEY, createSeedClaims()));
-    setLimits(readJSON<ApprovalLimits>(LIMITS_KEY, DEFAULT_LIMITS));
-    setAuth(readJSON<AuthSession | null>(SESSION_KEY, null));
-    setThemeState(readJSON<ThemeMode>(THEME_KEY, "light"));
-    setReady(true);
-  }, []);
-
-  useEffect(() => {
-    if (!ready) return;
-    window.localStorage.setItem(CLAIMS_KEY, JSON.stringify(claims));
-  }, [claims, ready]);
-
-  useEffect(() => {
-    if (!ready) return;
-    if (auth) window.localStorage.setItem(SESSION_KEY, JSON.stringify(auth));
-    else window.localStorage.removeItem(SESSION_KEY);
-  }, [auth, ready]);
-
-  useEffect(() => {
-    if (!ready) return;
-    window.localStorage.setItem(LIMITS_KEY, JSON.stringify(limits));
-  }, [limits, ready]);
-
-  useEffect(() => {
-    if (!ready) return;
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    window.localStorage.setItem(THEME_KEY, JSON.stringify(theme));
-  }, [theme, ready]);
-
-  const signIn = useCallback((session: AuthSession) => setAuth(session), []);
-  const signOut = useCallback(() => setAuth(null), []);
-  const switchRole = useCallback(() => {
-    setAuth((current) => current ? { ...current, role: current.role === "user" ? "approver" : "user" } : current);
-  }, []);
-  const setTheme = useCallback((nextTheme: ThemeMode) => setThemeState(nextTheme), []);
-  const getClaim = useCallback((claimId: string) => claims.find((claim) => claim.id === claimId), [claims]);
-
-  const addClaim = useCallback((values: ClaimFormValues, documents: NewClaimDocument[]) => {
-    const currentYear = new Date().getFullYear();
-    const prefix = `MCS-${currentYear}-`;
-    const lastNumber = claims.reduce((max, claim) => {
-      const match = claim.id.startsWith(prefix) ? Number(claim.id.slice(prefix.length)) : 0;
-      return Number.isFinite(match) ? Math.max(max, match) : max;
-    }, 0);
-    const requiredCount = requiredApprovalCount(values.claimAmount, limits);
-    const claim: Claim = {
-      ...values,
-      id: `${prefix}${String(lastNumber + 1).padStart(4, "0")}`,
-      status: "Pending",
-      currentLevel: 1,
-      requiredApprovalCount: requiredCount,
-      submittedAt: new Date().toISOString(),
-      documents: documents.map(({ name, type, size, category }) => ({ name, type, size, category })),
-      approvals: [],
-    };
-    setClaims((previous) => [claim, ...previous]);
-    return claim;
-  }, [claims, limits]);
-
-  const decideClaim = useCallback((claimId: string, action: "approved" | "rejected", remarks: string) => {
-    const actor = auth?.email.split("@")[0]?.replace(/[._-]/g, " ") || "Claims Approver";
-    setClaims((previous) => previous.map((claim) => {
-      if (claim.id !== claimId || claim.status !== "Pending" || !claim.currentLevel) return claim;
-      const approval: ApprovalRecord = {
-        level: claim.currentLevel,
-        action,
-        actor,
-        remarks: remarks.trim(),
-        at: new Date().toISOString(),
-      };
-      if (action === "rejected") {
-        return { ...claim, status: "Rejected", currentLevel: null, approvals: [...claim.approvals, approval] };
-      }
-      const isFinal = claim.currentLevel >= claim.requiredApprovalCount;
-      return {
-        ...claim,
-        status: isFinal ? "Approved" : "Pending",
-        currentLevel: isFinal ? null : (claim.currentLevel + 1) as 1 | 2 | 3,
-        approvals: [...claim.approvals, approval],
-      };
-    }));
-  }, [auth]);
-
-  const updateLimits = useCallback((nextLimits: ApprovalLimits) => setLimits(nextLimits), []);
-  const importClaims = useCallback((rows: Array<{ values: ClaimFormValues; documents?: NewClaimDocument[] }>) => {
-    const imported = rows.map(({ values, documents = [] }) => addClaim(values, documents));
-    return imported.map((claim) => claim.id);
-  }, [addClaim]);
-
-  const value = useMemo<MCSContextValue>(() => ({
-    ready,
-    claims,
-    limits,
-    auth,
-    theme,
-    weatherCity,
-    setWeatherCity,
-    setTheme,
-    signIn,
-    signOut,
-    switchRole,
-    addClaim,
-    decideClaim,
-    updateLimits,
-    getClaim,
-    importClaims,
-  }), [ready, claims, limits, auth, theme, weatherCity, setTheme, signIn, signOut, switchRole, addClaim, decideClaim, updateLimits, getClaim, importClaims]);
-
-  return <MCSContext.Provider value={value}>{children}</MCSContext.Provider>;
+/** Save the login after a successful signin. */
+export function startSession(queryClient: QueryClient, session: AuthSession) {
+  window.localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  queryClient.setQueryData(sessionQueryKey, session);
 }
 
+/** Forget the login: token, saved session and every cached list. */
+export function endSession(queryClient: QueryClient) {
+  tokenStorage.clear();
+  window.localStorage.removeItem(SESSION_KEY);
+  queryClient.setQueryData(sessionQueryKey, null);
+  queryClient.removeQueries({
+    predicate: (query) => query.queryKey[0] !== sessionQueryKey[0] && query.queryKey[0] !== themeQueryKey[0],
+  });
+}
+
+function useSession(): AuthSession | null {
+  const { data } = useQuery<AuthSession | null>({
+    queryKey: sessionQueryKey,
+    queryFn: readStoredSession,
+    initialData: readStoredSession,
+    staleTime: Infinity,
+    gcTime: Infinity,
+  });
+  return data ?? null;
+}
+
+// ---------------- theme ----------------
+
+function readStoredTheme(): ThemeMode {
+  try {
+    return window.localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
+  } catch {
+    return "light";
+  }
+}
+
+function useThemeQuery(): ThemeMode {
+  const { data } = useQuery<ThemeMode>({
+    queryKey: themeQueryKey,
+    queryFn: readStoredTheme,
+    initialData: readStoredTheme,
+    staleTime: Infinity,
+    gcTime: Infinity,
+  });
+  return data;
+}
+
+/** Call once (in App) so the `dark` class follows the theme. */
+export function useApplyTheme() {
+  const theme = useThemeQuery();
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+  }, [theme]);
+}
+
+// ---------------- the hook every screen uses ----------------
+
 export function useMCS() {
-  const context = useContext(MCSContext);
-  if (!context) throw new Error("useMCS must be used within MCSProvider");
-  return context;
+  const queryClient = useQueryClient();
+  const auth = useSession();
+  const theme = useThemeQuery();
+  const logout = useLogoutMutation();
+  const decision = useDecisionMutation();
+
+  // one query per role; `enabled` keeps the other roles' queries idle
+  const role = auth?.role;
+  const mine = useMyClaimsQuery(role === "user");
+  const pending = useApproverClaimsQuery("pending", role === "approver");
+  const history = useApproverClaimsQuery("history", role === "approver");
+  const all = useAdminClaimsQuery(role === "admin");
+
+  const claims = useMemo<Claim[]>(() => {
+    if (role === "user") return mine.data ?? [];
+    if (role === "admin") return all.data ?? [];
+    if (role === "approver") {
+      // waiting on my level first, then claims I already decided (no duplicates)
+      const waiting = pending.data ?? [];
+      const ids = new Set(waiting.map((claim) => claim.id));
+      return [...waiting, ...(history.data ?? []).filter((claim) => !ids.has(claim.id))];
+    }
+    return [];
+  }, [role, mine.data, all.data, pending.data, history.data]);
+
+  const active = role === "user" ? mine : role === "admin" ? all : pending;
+  const claimsError = active.error instanceof ApiError ? active.error : null;
+  const claimsLoading = active.isLoading && active.fetchStatus !== "idle";
+  const { refetch } = active;
+
+  const { mutate: sendLogout } = logout;
+  const { mutateAsync: sendDecision } = decision;
+
+  return {
+    ready: true,
+    auth,
+    claims,
+    claimsLoading,
+    claimsError,
+    refetchClaims: useCallback(() => void refetch(), [refetch]),
+    getClaim: useCallback((claimId: string) => claims.find((claim) => claim.id === claimId), [claims]),
+
+    /** Approver only: approve (claim moves to the next level) or reject (claim ends). */
+    decideClaim: useCallback(
+      (claimId: string, action: "approved" | "rejected", remarks: string) =>
+        sendDecision({
+          claimNumber: claimId,
+          action: action === "approved" ? "APPROVED" : "REJECTED",
+          remarks: remarks.trim(),
+        }),
+      [sendDecision],
+    ),
+
+    signIn: useCallback((session: AuthSession) => startSession(queryClient, session), [queryClient]),
+    signOut: useCallback(() => {
+      const token = tokenStorage.get();
+      if (token) sendLogout(token); // revoke the token on the server
+      endSession(queryClient);
+    }, [queryClient, sendLogout]),
+
+    theme,
+    setTheme: useCallback(
+      (next: ThemeMode) => {
+        window.localStorage.setItem(THEME_KEY, next);
+        queryClient.setQueryData(themeQueryKey, next);
+      },
+      [queryClient],
+    ),
+    weatherCity: auth?.location || "Pune",
+  };
 }

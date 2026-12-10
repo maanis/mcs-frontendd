@@ -5,16 +5,20 @@ import { z } from "zod";
 import { ArrowLeftRight, ArrowRight, Eye, EyeOff } from "lucide-react";
 import { toast } from "sonner";
 
+import { CityInput } from "@/components/city-input";
 import { Field } from "@/components/field";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { zodResolver } from "@/lib/form-utils";
-import { loginSchema, type AppRole } from "@/lib/mcs-model";
+import { applyApiFieldErrors, zodResolver } from "@/lib/form-utils";
+import { loginSchema, workspaceHome } from "@/lib/mcs-model";
 import { useMCS } from "@/lib/mcs-store";
+import { useSigninMutation, useSignupMutation } from "@/lib/api/auth";
+import { toSession } from "@/lib/api/mappers";
+import type { ApiUser } from "@/lib/api/types";
 
 type AuthMode = "login" | "signup";
-type LoginValues = { email: string; password: string; role: AppRole };
+type LoginValues = { email: string; password: string };
 
 const signupSchema = z
   .object({
@@ -22,11 +26,13 @@ const signupSchema = z
       .string()
       .trim()
       .min(2, "Enter your full name")
-      .max(60, "Name is too long"),
-    email: z.string().trim().email("Enter a valid email address"),
-    password: z.string().min(6, "Password must be at least 6 characters"),
+      .max(100, "Name is too long")
+      .regex(/^[A-Za-z .'-]+$/, "Letters, spaces and . ' - only"),
+    email: z.string().trim().email("Enter a valid email address").max(150, "Email is too long"),
+    phone: z.string().trim().regex(/^[6-9]\d{9}$/, "Enter a valid 10-digit mobile number"),
+    location: z.string().trim().min(1, "Enter your city").max(150, "Location is too long"),
+    password: z.string().min(8, "Password must be at least 8 characters").max(64, "Password is too long"),
     confirmPassword: z.string().min(1, "Confirm your password"),
-    role: z.enum(["user", "approver"]),
   })
   .refine((data) => data.password === data.confirmPassword, {
     message: "Passwords do not match",
@@ -35,58 +41,11 @@ const signupSchema = z
 
 type SignupValues = z.infer<typeof signupSchema>;
 
-function RoleToggle({
-  value,
-  onChange,
-}: {
-  value: AppRole;
-  onChange: (role: AppRole) => void;
-}) {
-  const isApprover = value === "approver";
-
-  return (
-    <div className="space-y-1.5">
-      <span className="text-xs font-medium text-foreground">Role</span>
-      <div className="relative grid grid-cols-2 rounded-lg bg-muted p-1">
-        <span
-          aria-hidden="true"
-          className={cn(
-            "pointer-events-none absolute inset-y-1 left-1 w-[calc(50%-4px)] transform-gpu rounded-md bg-background shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
-            isApprover ? "translate-x-full" : "translate-x-0",
-          )}
-        />
-        <button
-          type="button"
-          onClick={() => onChange("user")}
-          className={cn(
-            "relative z-10 h-7 rounded-md text-xs font-medium transition-colors duration-150",
-            !isApprover
-              ? "text-foreground"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          Claims user
-        </button>
-        <button
-          type="button"
-          onClick={() => onChange("approver")}
-          className={cn(
-            "relative z-10 h-7 rounded-md text-xs font-medium transition-colors duration-150",
-            isApprover
-              ? "text-foreground"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          Approver
-        </button>
-      </div>
-    </div>
-  );
-}
-
 export default function LoginPage() {
   const { auth, ready, signIn } = useMCS();
   const navigate = useNavigate();
+  const signinMutation = useSigninMutation();
+  const signupMutation = useSignupMutation();
   const { pathname } = useLocation();
 
   const [mode, setMode] = useState<AuthMode>(
@@ -97,7 +56,7 @@ export default function LoginPage() {
 
   const loginForm = useForm<LoginValues>({
     resolver: zodResolver<LoginValues>(loginSchema),
-    defaultValues: { email: "", password: "", role: "user" },
+    defaultValues: { email: "", password: "" },
   });
 
   const signupForm = useForm<SignupValues>({
@@ -105,19 +64,17 @@ export default function LoginPage() {
     defaultValues: {
       fullName: "",
       email: "",
+      phone: "",
+      location: "",
       password: "",
       confirmPassword: "",
-      role: "user",
     },
   });
-
-  const loginRole = loginForm.watch("role");
-  const signupRole = signupForm.watch("role");
 
   if (ready && auth) {
     return (
       <Navigate
-        to={auth.role === "approver" ? "/approver/dashboard" : "/user/dashboard"}
+        to={workspaceHome(auth.role)}
         replace
       />
     );
@@ -142,22 +99,56 @@ export default function LoginPage() {
     );
   };
 
-  const onLoginSubmit = (values: LoginValues) => {
-    signIn({ email: values.email.trim().toLowerCase(), role: values.role });
-    toast.success("Signed in");
-    void navigate(
-      values.role === "approver" ? "/approver/dashboard" : "/user/dashboard",
-    );
+  const enterWorkspace = (user: ApiUser) => {
+    signIn(toSession(user));
+    void navigate(workspaceHome(toSession(user).role));
   };
 
-  const onSignupSubmit = (values: SignupValues) => {
-    signIn({ email: values.email.trim().toLowerCase(), role: values.role });
-    toast.success("Account created", {
-      description: `Welcome to MCS, ${values.fullName.trim()}`,
-    });
-    void navigate(
-      values.role === "approver" ? "/approver/dashboard" : "/user/dashboard",
-    );
+  const onLoginSubmit = async (values: LoginValues) => {
+    try {
+      const response = await signinMutation.mutateAsync({
+        email: values.email.trim().toLowerCase(),
+        password: values.password,
+      });
+      toast.success("Signed in");
+      enterWorkspace(response.user);
+    } catch (error) {
+      if (!applyApiFieldErrors(error, loginForm.setError, { email: "email", password: "password" })) {
+        toast.error(error instanceof Error ? error.message : "Sign in failed");
+      }
+    }
+  };
+
+  const onSignupSubmit = async (values: SignupValues) => {
+    const email = values.email.trim().toLowerCase();
+    try {
+      await signupMutation.mutateAsync({
+        name: values.fullName.trim(),
+        email,
+        password: values.password,
+        phone: values.phone.trim(),
+        location: values.location.trim(),
+      });
+    } catch (error) {
+      const applied = applyApiFieldErrors(error, signupForm.setError, {
+        name: "fullName",
+        email: "email",
+        phone: "phone",
+        location: "location",
+        password: "password",
+      });
+      if (!applied) toast.error(error instanceof Error ? error.message : "Could not create the account");
+      return;
+    }
+    try {
+      const response = await signinMutation.mutateAsync({ email, password: values.password });
+      toast.success("Account created", { description: `Welcome to MCS, ${values.fullName.trim()}` });
+      enterWorkspace(response.user);
+    } catch {
+      toast.success("Account created. Please sign in.");
+      loginForm.setValue("email", email);
+      switchMode("login");
+    }
   };
 
   const isSignup = mode === "signup";
@@ -207,13 +198,6 @@ export default function LoginPage() {
             className="mt-4 space-y-3"
             noValidate
           >
-            <input type="hidden" {...signupForm.register("role")} />
-            <RoleToggle
-              value={signupRole}
-              onChange={(role) =>
-                signupForm.setValue("role", role, { shouldValidate: true })
-              }
-            />
 
             <Field
               label="Full name"
@@ -247,6 +231,38 @@ export default function LoginPage() {
 
             <div className="grid grid-cols-2 gap-2.5">
               <Field
+                label="Mobile number"
+                htmlFor="signup-phone"
+                error={signupForm.formState.errors.phone?.message}
+              >
+                <Input
+                  id="signup-phone"
+                  type="tel"
+                  inputMode="numeric"
+                  maxLength={10}
+                  autoComplete="tel-national"
+                  placeholder="9876543210"
+                  className="h-9 text-[13px]"
+                  {...signupForm.register("phone")}
+                />
+              </Field>
+              <Field
+                label="City"
+                htmlFor="signup-location"
+                error={signupForm.formState.errors.location?.message}
+              >
+                <CityInput
+                  id="signup-location"
+                  type="text"
+                  placeholder="Hyderabad"
+                  className="h-9 text-[13px]"
+                  {...signupForm.register("location")}
+                />
+              </Field>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field
                 label="Password"
                 htmlFor="signup-password"
                 error={signupForm.formState.errors.password?.message}
@@ -256,7 +272,7 @@ export default function LoginPage() {
                     id="signup-password"
                     type={showSignupPassword ? "text" : "password"}
                     autoComplete="new-password"
-                    placeholder="Min 6 chars"
+                    placeholder="Min 8 chars"
                     className="h-9 pr-8 text-[13px]"
                     {...signupForm.register("password")}
                   />
@@ -320,7 +336,7 @@ export default function LoginPage() {
         </div>
 
         <p className="text-center text-[11px] text-muted-foreground lg:text-left">
-          © {new Date().getFullYear()} MCS · Demo mode
+          © {new Date().getFullYear()} MCS
         </p>
       </section>
 
@@ -367,13 +383,6 @@ export default function LoginPage() {
             className="mt-5 space-y-3.5"
             noValidate
           >
-            <input type="hidden" {...loginForm.register("role")} />
-            <RoleToggle
-              value={loginRole}
-              onChange={(role) =>
-                loginForm.setValue("role", role, { shouldValidate: true })
-              }
-            />
 
             <Field
               label="Email"
@@ -446,7 +455,7 @@ export default function LoginPage() {
         </div>
 
         <p className="text-center text-[11px] text-muted-foreground lg:text-right">
-          © {new Date().getFullYear()} MCS · Demo mode
+          © {new Date().getFullYear()} MCS
         </p>
       </section>
 

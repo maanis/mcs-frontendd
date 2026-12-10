@@ -3,44 +3,73 @@ import { Link, Navigate, useNavigate } from "react-router";
 import { toast } from "sonner";
 
 import { AuthLayout } from "@/components/auth-layout";
-import { Field, selectClassName } from "@/components/field";
+import { CityInput } from "@/components/city-input";
+import { Field } from "@/components/field";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { zodResolver } from "@/lib/form-utils";
-import { signupSchema, type AppRole } from "@/lib/mcs-model";
+import { useSigninMutation, useSignupMutation } from "@/lib/api/auth";
+import { toSession } from "@/lib/api/mappers";
+import { applyApiFieldErrors, zodResolver } from "@/lib/form-utils";
+import { signupSchema, workspaceHome } from "@/lib/mcs-model";
 import { useMCS } from "@/lib/mcs-store";
 
-type SignupValues = { name: string; email: string; password: string; role: AppRole; city: string };
+type SignupValues = { name: string; email: string; password: string; phone: string; city: string };
 
 export default function SignupPage() {
-  const { auth, ready, signIn, setWeatherCity } = useMCS();
+  const { auth, ready, signIn } = useMCS();
   const navigate = useNavigate();
+  const signupMutation = useSignupMutation();
+  const signinMutation = useSigninMutation();
   const {
     register,
     handleSubmit,
+    setError,
     formState: { errors, isSubmitting },
   } = useForm<SignupValues>({
     resolver: zodResolver<SignupValues>(signupSchema),
-    defaultValues: { name: "", email: "", password: "", role: "user", city: "" },
+    defaultValues: { name: "", email: "", password: "", phone: "", city: "" },
   });
 
   if (ready && auth) {
-    return <Navigate to={auth.role === "approver" ? "/approver/dashboard" : "/user/dashboard"} replace />;
+    return <Navigate to={workspaceHome(auth.role)} replace />;
   }
 
-  const onSubmit = (values: SignupValues) => {
-    // Per the roadmap, only the mock session (email + role) is persisted. Name/password are
-    // discarded; the city is only used for the header weather chip during this visit.
-    setWeatherCity(values.city.trim());
-    signIn({ email: values.email.trim().toLowerCase(), role: values.role });
-    toast.success(`Welcome, ${values.name.trim()}`);
-    void navigate(values.role === "approver" ? "/approver/dashboard" : "/user/dashboard");
+  const onSubmit = async (values: SignupValues) => {
+    const email = values.email.trim().toLowerCase();
+    try {
+      await signupMutation.mutateAsync({
+        name: values.name.trim(),
+        email,
+        password: values.password,
+        phone: values.phone.trim(),
+        location: values.city.trim(),
+      });
+    } catch (error) {
+      const applied = applyApiFieldErrors(error, setError, {
+        name: "name",
+        email: "email",
+        phone: "phone",
+        location: "city",
+        password: "password",
+      });
+      if (!applied) toast.error(error instanceof Error ? error.message : "Could not create the account");
+      return;
+    }
+    try {
+      const response = await signinMutation.mutateAsync({ email, password: values.password });
+      signIn(toSession(response.user));
+      toast.success(`Welcome, ${values.name.trim()}`);
+      void navigate("/user/dashboard");
+    } catch {
+      toast.success("Account created. Please sign in.");
+      void navigate("/login");
+    }
   };
 
   return (
     <AuthLayout
       title="Create your account"
-      subtitle="Set up a mock workspace profile to explore MCS."
+      subtitle="Sign up to raise and track motor insurance claims."
       footer={
         <>
           Already have an account?{" "}
@@ -61,18 +90,23 @@ export default function SignupPage() {
           <Input id="password" type="password" autoComplete="new-password" {...register("password")} />
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Role" htmlFor="role" error={errors.role?.message}>
-            <select id="role" className={selectClassName} {...register("role")}>
-              <option value="user">Claims user</option>
-              <option value="approver">Approver</option>
-            </select>
+          <Field label="Mobile number" htmlFor="phone" error={errors.phone?.message}>
+            <Input
+              id="phone"
+              type="tel"
+              inputMode="numeric"
+              maxLength={10}
+              autoComplete="tel-national"
+              placeholder="9876543210"
+              {...register("phone")}
+            />
           </Field>
           <Field label="City" htmlFor="city" error={errors.city?.message}>
-            <Input id="city" autoComplete="address-level2" placeholder="Pune" {...register("city")} />
+            <CityInput id="city" placeholder="Hyderabad" {...register("city")} />
           </Field>
         </div>
         <Button type="submit" className="w-full" disabled={isSubmitting}>
-          Create account
+          {isSubmitting ? "Creating account..." : "Create account"}
         </Button>
       </form>
     </AuthLayout>

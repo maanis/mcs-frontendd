@@ -22,6 +22,7 @@ import {
 import { toast } from "sonner";
 
 import { AppShell } from "@/components/app-shell";
+import { AuthenticatedImage } from "@/components/authenticated-image";
 import { EmptyState, StatusBadge } from "@/components/mcs-ui";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -70,14 +71,11 @@ function CopyableValue({
           <button
             type="button"
             onClick={handleCopy}
-            title={`Copy ${label.toLowerCase()}`} aria-label={`Copy ${label}`}
+            title={`Copy ${label.toLowerCase()}`}
+            aria-label={`Copy ${label}`}
             className="grid size-5 shrink-0 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover:opacity-100"
           >
-            {copied ? (
-              <Check className="size-3 text-emerald-600" />
-            ) : (
-              <Copy className="size-3" />
-            )}
+            {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
           </button>
         )}
       </dd>
@@ -87,12 +85,14 @@ function CopyableValue({
 
 function formatSize(bytes: number) {
   return bytes >= 1_000_000
-    ? `${(bytes / 1_000_000).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1000))} KB`;
+    ? `${(bytes / 1_000_000).toFixed(1)} MB`
+    : `${Math.max(1, Math.round(bytes / 1000))} KB`;
 }
 
 export default function ClaimDetailPage() {
   const { id } = useParams();
-  const { auth, getClaim, decideClaim, ready } = useMCS();
+  const { auth, getClaim, decideClaim, ready, claimsLoading } = useMCS();
+  const [deciding, setDeciding] = useState(false);
 
   const [rejectMode, setRejectMode] = useState(false);
   const [remarks, setRemarks] = useState("");
@@ -101,9 +101,10 @@ export default function ClaimDetailPage() {
 
   const claim = id ? getClaim(id) : undefined;
   const isApprover = auth?.role === "approver";
-  const backTo = isApprover ? "/approver/approvals" : "/user/claims";
+  const backTo =
+    auth?.role === "admin" ? "/admin/claims" : isApprover ? "/approver/approvals" : "/user/claims";
 
-  if (!ready) return null;
+  if (!ready || (claimsLoading && !claim)) return null;
 
   if (!claim) {
     return (
@@ -126,7 +127,9 @@ export default function ClaimDetailPage() {
     );
   }
 
-  const canDecide = isApprover && claim.status === "Pending";
+  // only the approver whose level the claim is waiting on can decide (admins and users see it read-only)
+  const canDecide =
+    isApprover && claim.status === "Pending" && claim.currentLevel === auth?.approverLevel;
   const totalLevels = Math.max(1, claim.requiredApprovalCount);
   const currentLevel = claim.currentLevel ?? 1;
 
@@ -138,12 +141,31 @@ export default function ClaimDetailPage() {
     }, 50);
   };
 
+  const submitDecision = async (action: "approved" | "rejected", text: string) => {
+    setDeciding(true);
+    try {
+      const updated = await decideClaim(claim.id, action, text);
+      setRemarks("");
+      setRejectMode(false);
+      if (action === "rejected") {
+        toast.error("Claim rejected", { description: text });
+      } else if (updated.status === "Approved") {
+        toast.success("Claim fully approved");
+      } else {
+        toast.success("Approval recorded", {
+          description: `Moved to level ${updated.currentLevel}.`,
+        });
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not save the decision");
+    } finally {
+      setDeciding(false);
+    }
+  };
+
   const handleApprove = () => {
     setRemarksError("");
-    decideClaim(claim.id, "approved", remarks.trim());
-    setRemarks("");
-    setRejectMode(false);
-    toast.success("Approval recorded");
+    void submitDecision("approved", remarks.trim());
   };
 
   const handleConfirmReject = () => {
@@ -154,10 +176,7 @@ export default function ClaimDetailPage() {
       return;
     }
     setRemarksError("");
-    decideClaim(claim.id, "rejected", trimmed);
-    setRemarks("");
-    setRejectMode(false);
-    toast.error("Claim rejected", { description: trimmed });
+    void submitDecision("rejected", trimmed);
   };
 
   return (
@@ -165,12 +184,7 @@ export default function ClaimDetailPage() {
       title={claim.id}
       description={`${claim.vehicleNo} ·${claim.ownerName}`}
       actions={
-        <Button
-          asChild
-          variant="outline"
-          size="sm"
-          className="h-8 gap-1.5 rounded-lg text-xs"
-        >
+        <Button asChild variant="outline" size="sm" className="h-8 gap-1.5 rounded-lg text-xs">
           <Link to={backTo}>
             <ArrowLeft className="size-3.5" />
             Back
@@ -228,6 +242,7 @@ export default function ClaimDetailPage() {
                     variant="outline"
                     size="sm"
                     onClick={openRejectForm}
+                    disabled={deciding}
                     className={cn(
                       "h-8 gap-1.5 rounded-lg border-destructive/30 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive",
                       rejectMode && "bg-destructive/10 ring-1 ring-destructive/40",
@@ -240,6 +255,7 @@ export default function ClaimDetailPage() {
                     type="button"
                     size="sm"
                     onClick={handleApprove}
+                    disabled={deciding}
                     className="h-8 gap-1.5 rounded-lg bg-emerald-800 text-xs text-white hover:bg-emerald-900"
                   >
                     <Check className="size-3.5" />
@@ -312,10 +328,7 @@ export default function ClaimDetailPage() {
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
                   <div className="text-[11px]">
                     {remarksError ? (
-                      <span
-                        role="alert"
-                        className="flex items-center gap-1 text-destructive"
-                      >
+                      <span role="alert" className="flex items-center gap-1 text-destructive">
                         <AlertCircle className="size-3 shrink-0" />
                         {remarksError}
                       </span>
@@ -457,9 +470,7 @@ export default function ClaimDetailPage() {
                   </span>
                 </div>
 
-                <p className="mt-3 text-xs font-medium text-foreground">
-                  {claim.incidentLocation}
-                </p>
+                <p className="mt-3 text-xs font-medium text-foreground">{claim.incidentLocation}</p>
                 <div className="mt-2.5 rounded-xl border border-border/70 bg-muted/30 p-3.5 text-[13px] leading-relaxed text-foreground/90">
                   {claim.incidentDetails}
                 </div>
@@ -469,12 +480,9 @@ export default function ClaimDetailPage() {
             {/* Documents */}
             <section className="rounded-2xl border border-border/80 bg-card p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
               <div className="flex items-center justify-between border-b border-border/70 pb-3">
-                <h2 className="text-xs font-semibold text-foreground">
-                  Attached documents
-                </h2>
+                <h2 className="text-xs font-semibold text-foreground">Attached documents</h2>
                 <span className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
-                  {claim.documents.length}{" "}
-                  {claim.documents.length === 1 ? "file" : "files"}
+                  {claim.documents.length} {claim.documents.length === 1 ? "file" : "files"}
                 </span>
               </div>
 
@@ -487,13 +495,21 @@ export default function ClaimDetailPage() {
                         key={`${doc.category}-${doc.name}`}
                         className="flex items-center gap-3 rounded-xl border border-border/80 bg-background/60 p-3 transition-all hover:border-border hover:bg-muted/30"
                       >
-                        <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                          {isImage ? (
-                            <ImageIcon className="size-4" />
-                          ) : (
-                            <FileText className="size-4" />
-                          )}
-                        </span>
+                        {isImage && doc.filePath ? (
+                          <AuthenticatedImage
+                            filePath={doc.filePath}
+                            alt={doc.name}
+                            className="size-14 shrink-0 overflow-hidden rounded-lg border border-border/70"
+                          />
+                        ) : (
+                          <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+                            {isImage ? (
+                              <ImageIcon className="size-4" />
+                            ) : (
+                              <FileText className="size-4" />
+                            )}
+                          </span>
+                        )}
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-[13px] font-medium text-foreground">
                             {doc.name}
@@ -501,9 +517,7 @@ export default function ClaimDetailPage() {
                           <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
                             <span className="truncate">{doc.category}</span>
                             <span>·</span>
-                            <span className="shrink-0 tabular-nums">
-                              {formatSize(doc.size)}
-                            </span>
+                            <span className="shrink-0 tabular-nums">{formatSize(doc.size)}</span>
                           </p>
                         </div>
                       </li>
@@ -511,9 +525,7 @@ export default function ClaimDetailPage() {
                   })}
                 </ul>
               ) : (
-                <p className="mt-4 text-xs text-muted-foreground">
-                  No documents attached.
-                </p>
+                <p className="mt-4 text-xs text-muted-foreground">No documents attached.</p>
               )}
             </section>
           </div>
@@ -522,9 +534,7 @@ export default function ClaimDetailPage() {
           <aside className="xl:sticky xl:top-16 xl:col-span-4">
             <section className="rounded-2xl border border-border/80 bg-card p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
               <div className="flex items-center justify-between border-b border-border/70 pb-3">
-                <h2 className="text-xs font-semibold text-foreground">
-                  Approval timeline
-                </h2>
+                <h2 className="text-xs font-semibold text-foreground">Approval timeline</h2>
                 <span className="text-[11px] tabular-nums text-muted-foreground">
                   {claim.approvals.length}/{totalLevels} completed
                 </span>
@@ -554,8 +564,7 @@ export default function ClaimDetailPage() {
                           Level {a.level} {a.action}
                         </p>
                         <p className="mt-0.5 text-[11px] text-muted-foreground">
-                          <span className="capitalize">{a.actor}</span> ·{" "}
-                          {formatDate(a.at)}
+                          <span className="capitalize">{a.actor}</span> · {formatDate(a.at)}
                         </p>
                         {a.remarks && (
                           <p className="mt-2 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
@@ -584,9 +593,7 @@ export default function ClaimDetailPage() {
                 )}
 
                 {!claim.approvals.length && claim.status !== "Pending" && (
-                  <li className="text-xs text-muted-foreground">
-                    No decisions recorded.
-                  </li>
+                  <li className="text-xs text-muted-foreground">No decisions recorded.</li>
                 )}
               </ol>
             </section>

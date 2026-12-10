@@ -2,6 +2,7 @@ import { Link, useNavigate } from "react-router";
 import { ClipboardCheck, FilePlus2, ShieldCheck } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { workspaceHome } from "@/lib/mcs-model";
 import { useMCS } from "@/lib/mcs-store";
 import { useEffect } from "react";
 
@@ -19,7 +20,7 @@ export default function HomePage() {
     navigate("/login", { replace: true });
   }, []);
 
-  const workspace = auth?.role === "approver" ? "/approver/dashboard" : "/user/dashboard";
+  const workspace = auth ? workspaceHome(auth.role) : "/user/dashboard";
   return (
     <div className="min-h-screen bg-background">
       <header className="mx-auto flex h-[68px] max-w-6xl items-center justify-between px-4 sm:px-6">

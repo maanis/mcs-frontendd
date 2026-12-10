@@ -1,19 +1,20 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 
 import { App } from "@/App";
 import { ClaimsTable } from "@/components/mcs-ui";
-import { MCSProvider } from "@/lib/mcs-store";
 import { requiredApprovalCount, DEFAULT_LIMITS, createSeedClaims } from "@/lib/mcs-model";
 
 function renderAt(path: string) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <MemoryRouter initialEntries={[path]}>
-      <MCSProvider>
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[path]}>
         <App />
-      </MCSProvider>
-    </MemoryRouter>,
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
@@ -32,6 +33,8 @@ describe("App routing", () => {
     renderAt("/signup");
     expect(screen.getByRole("heading", { name: /create your account/i })).toBeInTheDocument();
     expect(screen.getByLabelText("Full name")).toBeInTheDocument();
+    expect(screen.getByLabelText("Mobile number")).toBeInTheDocument();
+    expect(screen.getByLabelText("City")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/login");
   });
 

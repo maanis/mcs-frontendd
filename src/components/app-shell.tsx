@@ -21,6 +21,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Settings2,
+  Users,
   ShieldCheck,
   Sparkles,
   Sun,
@@ -29,8 +30,9 @@ import {
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
+import { useWeatherQuery } from "@/lib/api/weather";
 import { useMCS } from "@/lib/mcs-store";
-import type { AppRole } from "@/lib/mcs-model";
+import { workspaceHome, type AppRole } from "@/lib/mcs-model";
 
 type NavItem = { label: string; to: string; icon: typeof Activity };
 
@@ -44,257 +46,42 @@ const approverItems: NavItem[] = [
   { label: "Dashboard", to: "/approver/dashboard", icon: BarChart3 },
   { label: "Approvals", to: "/approver/approvals", icon: ClipboardCheck },
   { label: "History", to: "/approver/history", icon: History },
-  { label: "Approval limits", to: "/approver/limits", icon: Settings2 },
 ];
 
-type WeatherState = {
-  city: string;
-  temperature: string;
-  summary: string;
-  code: number;
-  source: "gps" | "ip" | "city" | "loading";
-};
+const adminItems: NavItem[] = [
+  { label: "Dashboard", to: "/admin/dashboard", icon: BarChart3 },
+  { label: "All claims", to: "/admin/claims", icon: FileText },
+  { label: "Users & approvers", to: "/admin/users", icon: Users },
+  { label: "Approval limits", to: "/admin/limits", icon: Settings2 },
+];
 
-const WEATHER_CACHE_KEY = "mcs_weather_cache_v2";
-const WEATHER_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
-
-function describeWmoCode(code: number): string {
-  if (code === 0) return "Clear";
-  if (code <= 2) return "Partly cloudy";
-  if (code === 3) return "Overcast";
-  if (code === 45 || code === 48) return "Foggy";
-  if (code >= 51 && code <= 57) return "Drizzle";
-  if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return "Rain";
-  if (code >= 71 && code <= 77) return "Snow";
-  if (code >= 95) return "Thunderstorm";
-  return "Cloudy";
-}
-
-function WeatherIcon({ code }: { code: number }) {
+function WeatherIcon({ condition }: { condition: string }) {
   const cls = "size-3.5 shrink-0 text-primary";
-  if (code === 0) return <Sun className={cls} aria-hidden="true" />;
-  if (code <= 2) return <CloudSun className={cls} aria-hidden="true" />;
-  if (code === 45 || code === 48) return <CloudFog className={cls} aria-hidden="true" />;
-  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
-    return <CloudRain className={cls} aria-hidden="true" />;
-  }
-  if (code >= 95) return <CloudLightning className={cls} aria-hidden="true" />;
-  return <Cloud className={cls} aria-hidden="true" />;
+  if (condition === "Clear") return <Sun className={cls} aria-hidden="true" />;
+  if (condition === "Rain" || condition === "Drizzle") return <CloudRain className={cls} aria-hidden="true" />;
+  if (condition === "Thunderstorm") return <CloudLightning className={cls} aria-hidden="true" />;
+  if (["Mist", "Fog", "Haze", "Smoke", "Dust"].includes(condition)) return <CloudFog className={cls} aria-hidden="true" />;
+  if (condition === "Clouds") return <Cloud className={cls} aria-hidden="true" />;
+  return <CloudSun className={cls} aria-hidden="true" />;
 }
 
-// 2. Enable high accuracy for suburb-level GPS coordinates
-function getBrowserCoords(timeoutMs = 8000): Promise<{ lat: number; lon: number } | null> {
-  if (typeof navigator === "undefined" || !("geolocation" in navigator)) {
-    return Promise.resolve(null);
-  }
-  return new Promise((resolve) => {
-    navigator.geolocation.getCurrentPosition(
-      (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
-      () => resolve(null),
-      { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 5 * 60 * 1000 },
-    );
-  });
-}
-
-function WeatherChip({ city: fallbackCity }: { city: string }) {
-  const [weather, setWeather] = useState<WeatherState>(() => {
-    try {
-      const raw = sessionStorage.getItem(WEATHER_CACHE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { savedAt: number; data: WeatherState };
-        if (Date.now() - parsed.savedAt < WEATHER_CACHE_TTL_MS) {
-          return parsed.data;
-        }
-      }
-    } catch {
-      // ignore storage errors
-    }
-    return {
-      city: fallbackCity,
-      temperature: "--°",
-      summary: "Loading",
-      code: 1,
-      source: "loading",
-    };
-  });
-
-  useEffect(() => {
-    // Skip fetch if we already have a fresh cached value
-    if (weather.source !== "loading") return;
-
-    const controller = new AbortController();
-
-    const loadWeather = async () => {
-      try {
-        let lat: number | undefined;
-        let lon: number | undefined;
-        let resolvedCity = fallbackCity;
-        let source: WeatherState["source"] = "city";
-
-        // 1. Try browser GPS first
-        const gps = await getBrowserCoords();
-        if (gps) {
-          lat = gps.lat;
-          lon = gps.lon;
-          source = "gps";
-
-          // Try OpenStreetMap Nominatim first (accurate Indian suburb/locality names)
-          try {
-            const nomRes = await fetch(
-              `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&zoom=14&accept-language=en`,
-              { signal: controller.signal },
-            );
-            if (nomRes.ok) {
-              const nom = (await nomRes.json()) as {
-                address?: {
-                  suburb?: string;
-                  neighbourhood?: string;
-                  quarter?: string;
-                  town?: string;
-                  city_district?: string;
-                  city?: string;
-                };
-              };
-              const a = nom.address;
-              resolvedCity =
-                a?.suburb ||
-                a?.neighbourhood ||
-                a?.quarter ||
-                a?.town ||
-                a?.city_district ||
-                a?.city ||
-                fallbackCity;
-            }
-          } catch {
-            // Fallback to BigDataCloud, preferring locality over city
-            try {
-              const revRes = await fetch(
-                `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=en`,
-                { signal: controller.signal },
-              );
-              if (revRes.ok) {
-                const rev = (await revRes.json()) as {
-                  locality?: string;
-                  city?: string;
-                  principalSubdivision?: string;
-                };
-                resolvedCity = rev.locality || rev.city || rev.principalSubdivision || fallbackCity;
-              }
-            } catch {
-              // keep fallbackCity
-            }
-          }
-        }
-
-        // 2. If GPS denied/unavailable, auto-detect city & coords via IP
-        if (lat === undefined || lon === undefined) {
-          try {
-            const ipRes = await fetch("https://ipwho.is/", { signal: controller.signal });
-            if (ipRes.ok) {
-              const ip = (await ipRes.json()) as {
-                success?: boolean;
-                city?: string;
-                latitude?: number;
-                longitude?: number;
-              };
-              if (ip.success && typeof ip.latitude === "number" && typeof ip.longitude === "number") {
-                lat = ip.latitude;
-                lon = ip.longitude;
-                resolvedCity = ip.city || fallbackCity;
-                source = "ip";
-              }
-            }
-          } catch {
-            // continue to fallbackCity geocoding
-          }
-        }
-
-        // 3. Final fallback: geocode the configured fallbackCity
-        if (lat === undefined || lon === undefined) {
-          const geoRes = await fetch(
-            `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(fallbackCity)}&count=1&language=en&format=json`,
-            { signal: controller.signal },
-          );
-          if (!geoRes.ok) throw new Error("Geocoding failed");
-          const geo = (await geoRes.json()) as {
-            results?: Array<{ latitude: number; longitude: number; name: string }>;
-          };
-          const first = geo.results?.[0];
-          if (!first) throw new Error("City not found");
-          lat = first.latitude;
-          lon = first.longitude;
-          resolvedCity = first.name;
-          source = "city";
-        }
-
-        // 4. Fetch live current weather from Open-Meteo (free, no API key)
-        const weatherRes = await fetch(
-          `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code&timezone=auto`,
-          { signal: controller.signal },
-        );
-        if (!weatherRes.ok) throw new Error("Weather fetch failed");
-        const forecast = (await weatherRes.json()) as {
-          current?: { temperature_2m?: number; weather_code?: number };
-        };
-
-        const temp = forecast.current?.temperature_2m;
-        const code = forecast.current?.weather_code ?? 1;
-        if (typeof temp !== "number") throw new Error("Missing temperature");
-
-        const next: WeatherState = {
-          city: resolvedCity,
-          temperature: `${Math.round(temp)}°C`,
-          summary: describeWmoCode(code),
-          code,
-          source,
-        };
-
-        setWeather(next);
-        try {
-          sessionStorage.setItem(
-            WEATHER_CACHE_KEY,
-            JSON.stringify({ savedAt: Date.now(), data: next }),
-          );
-        } catch {
-          // ignore storage quota errors
-        }
-      } catch {
-        if (!controller.signal.aborted) {
-          setWeather({
-            city: fallbackCity,
-            temperature: "28°C",
-            summary: "Partly cloudy",
-            code: 2,
-            source: "city",
-          });
-        }
-      }
-    };
-
-    void loadWeather();
-    return () => controller.abort();
-  }, [fallbackCity, weather.source]);
+/** Shows the user's city (saved at signup) and its current temperature. One API call: see lib/api/weather.ts */
+function WeatherChip({ city }: { city: string }) {
+  const { data, error } = useWeatherQuery(city);
 
   return (
     <div
       className="flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/35 px-2.5 py-1 text-[11px] text-muted-foreground"
-      title={`${weather.city} · ${weather.summary} (${weather.source === "gps"
-        ? "Live GPS location"
-        : weather.source === "ip"
-          ? "Detected via IP"
-          : "Default city"
-        })`}
+      title={error instanceof Error ? error.message : data ? `${data.city} · ${data.condition}` : city}
     >
-      <WeatherIcon code={weather.code} />
-      <span className="font-semibold tabular-nums text-foreground">
-        {weather.temperature}
-      </span>
-      <span className="hidden items-center gap-1 sm:inline-flex">
-        <span className="text-border">·</span>
+      {data && <WeatherIcon condition={data.condition} />}
+      {data && <span className="font-semibold tabular-nums text-foreground">{data.temp}°C</span>}
+      <span className="inline-flex items-center gap-1">
+        {data && <span className="text-border">·</span>}
         <MapPin className="size-3 text-muted-foreground/80" aria-hidden="true" />
-        <span className="max-w-[110px] truncate text-foreground/85">{weather.city}</span>
-        <span className="hidden text-border md:inline">·</span>
-        <span className="hidden md:inline">{weather.summary}</span>
+        <span className="max-w-[110px] truncate text-foreground/85">{data?.city ?? city}</span>
+        {data && <span className="hidden text-border md:inline">·</span>}
+        {data && <span className="hidden md:inline">{data.condition}</span>}
       </span>
     </div>
   );
@@ -310,12 +97,12 @@ function WorkspaceNav({
   onNavigate?: () => void;
 }) {
   const { pathname } = useLocation();
-  const items = role === "approver" ? approverItems : userItems;
+  const items = role === "admin" ? adminItems : role === "approver" ? approverItems : userItems;
 
   return (
     <nav
       className="space-y-0.5"
-      aria-label={`${role === "approver" ? "Approver" : "User"} navigation`}
+      aria-label={`${role === "admin" ? "Admin" : role === "approver" ? "Approver" : "User"} navigation`}
     >
       {items.map((item) => {
         const active = pathname === item.to || pathname.startsWith(`${item.to}/`);
@@ -403,7 +190,7 @@ function SidebarInner({
         )}
       >
         <Link
-          to={role === "approver" ? "/approver/dashboard" : "/user/dashboard"}
+          to={workspaceHome(role)}
           onClick={onNavigate}
           className="flex min-w-0 items-center gap-2"
           aria-label="MCS home"
@@ -450,24 +237,28 @@ function SidebarInner({
         {!collapsed && (
           <div className="rounded-xl border border-border/80 bg-background/80 p-3 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
-              {role === "approver" ? (
-                <ShieldCheck className="size-3.5 text-primary" />
-              ) : (
+              {role === "user" ? (
                 <Sparkles className="size-3.5 text-primary" />
+              ) : (
+                <ShieldCheck className="size-3.5 text-primary" />
               )}
-              <span>{role === "approver" ? "Approval SLA active" : "Faster claim review"}</span>
+              <span>
+                {role === "admin" ? "Access control" : role === "approver" ? "Approval SLA active" : "Faster claim review"}
+              </span>
             </div>
             <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-              {role === "approver"
-                ? "Review pending queue within 48h to avoid auto-escalation."
-                : "Attach RC copy and incident photos for quicker approval."}
+              {role === "admin"
+                ? "Register users and approvers, and monitor every claim."
+                : role === "approver"
+                  ? "Review the pending queue for your level to keep claims moving."
+                  : "Attach RC copy and incident photos for quicker approval."}
             </p>
             <Link
-              to={role === "approver" ? "/approver/approvals" : "/user/new-claim"}
+              to={role === "admin" ? "/admin/users" : role === "approver" ? "/approver/approvals" : "/user/new-claim"}
               onClick={onNavigate}
               className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
             >
-              <span>{role === "approver" ? "Open queue" : "Raise a claim"}</span>
+              <span>{role === "admin" ? "Manage users" : role === "approver" ? "Open queue" : "Raise a claim"}</span>
               <ArrowUpRight className="size-3" />
             </Link>
           </div>
@@ -579,6 +370,25 @@ function SidebarInner({
   );
 }
 
+function ApiStatusBanner() {
+  const { claimsError, claimsLoading, refetchClaims } = useMCS();
+
+  if (claimsError) {
+    return (
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive">
+        <span>Could not load claims: {claimsError.message}</span>
+        <button type="button" onClick={refetchClaims} className="font-medium underline underline-offset-2">
+          Retry
+        </button>
+      </div>
+    );
+  }
+  if (claimsLoading) {
+    return <div className="mb-4 text-xs text-muted-foreground">Loading claims…</div>;
+  }
+  return null;
+}
+
 export function AppShell({
   title,
   description,
@@ -595,7 +405,7 @@ export function AppShell({
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const role = auth?.role ?? "user";
-  const roleName = role === "approver" ? "Approver" : "Claims";
+  const roleName = role === "admin" ? "Admin" : role === "approver" ? "Approver" : "Claims";
   const email = auth?.email ?? "MCS member";
   const initial = email.charAt(0).toUpperCase();
 
@@ -700,6 +510,7 @@ export function AppShell({
               </div>
               {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
             </div>
+            <ApiStatusBanner />
             {children}
           </main>
         </div>

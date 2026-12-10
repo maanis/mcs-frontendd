@@ -1,5 +1,7 @@
-import type { FieldErrors, FieldValues, Resolver } from "react-hook-form";
+import type { FieldErrors, FieldValues, Path, Resolver, UseFormSetError } from "react-hook-form";
 import type { z } from "zod";
+
+import { ApiError } from "@/lib/api/client";
 
 /**
  * Minimal zod -> react-hook-form resolver. Used instead of @hookform/resolvers so that
@@ -16,4 +18,25 @@ export function zodResolver<T extends FieldValues>(schema: z.ZodType): Resolver<
     }
     return { values: {}, errors: errors as unknown as FieldErrors<T> };
   };
+}
+
+/**
+ * Copies backend validation errors (`errors` map) onto react-hook-form fields.
+ * `fieldMap` translates backend field names to form field names. Returns true if any was applied.
+ */
+export function applyApiFieldErrors<T extends FieldValues>(
+  error: unknown,
+  setError: UseFormSetError<T>,
+  fieldMap: Record<string, Path<T>>,
+): boolean {
+  if (!(error instanceof ApiError)) return false;
+  let applied = false;
+  for (const [field, message] of Object.entries(error.fieldErrors)) {
+    const target = fieldMap[field];
+    if (target) {
+      setError(target, { type: "server", message });
+      applied = true;
+    }
+  }
+  return applied;
 }

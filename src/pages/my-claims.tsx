@@ -1,16 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { ArrowUpDown, FilePlus2, RotateCcw } from "lucide-react";
-import { toast } from "sonner";
 
 import { AppShell } from "@/components/app-shell";
-import { ImportClaimsDialog } from "@/components/import-dialog";
 import {
   ClaimsTable,
   LoadingRows,
   PaginationBar,
   SearchField,
-  type ClaimItem,
 } from "@/components/mcs-ui";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,19 +28,11 @@ type SortOption = "newest" | "oldest" | "amount-desc" | "amount-asc";
 const PAGE_SIZE = 6;
 
 export default function MyClaimsPage() {
-  const { claims, ready } = useMCS();
+  const { claims, claimsLoading: loading } = useMCS();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [sort, setSort] = useState<SortOption>("newest");
   const [page, setPage] = useState(1);
-  const [loading, setLoading] = useState(true);
-  const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!ready) return;
-    const timer = window.setTimeout(() => setLoading(false), 200);
-    return () => window.clearTimeout(timer);
-  }, [ready]);
 
   // Reset to page 1 whenever filters or sort change
   useEffect(() => {
@@ -99,27 +88,12 @@ export default function MyClaimsPage() {
     setPage(1);
   };
 
-  const handleApprove = (claim: ClaimItem) => {
-    setActionLoadingId(claim.id);
-    // Replace with your store action, e.g.: approveClaim(claim.id)
-    toast.success(`Claim ${claim.id} approved`);
-    setActionLoadingId(null);
-  };
-
-  const handleReject = (claim: ClaimItem, reason: string) => {
-    setActionLoadingId(claim.id);
-    // Replace with your store action, e.g.: rejectClaim(claim.id, reason)
-    toast.error(`Claim ${claim.id} rejected`, { description: reason });
-    setActionLoadingId(null);
-  };
-
   return (
     <AppShell
       title="My claims"
       description="Search, filter, and track every motor claim you have raised."
       actions={
         <div className="flex items-center gap-2">
-          <ImportClaimsDialog />
           <Button size="sm" className="h-8 gap-1.5 rounded-lg text-xs" asChild>
             <Link to="/user/new-claim">
               <FilePlus2 className="size-3.5" />
@@ -225,9 +199,6 @@ export default function MyClaimsPage() {
           <>
             <ClaimsTable
               claims={paginated}
-              onApprove={handleApprove}
-              onReject={handleReject}
-              actionLoadingId={actionLoadingId}
               emptyTitle={hasActiveFilters ? "No matching claims" : "No claims yet"}
               emptyDescription={
                 hasActiveFilters

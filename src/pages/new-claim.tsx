@@ -21,8 +21,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import { zodResolver } from "@/lib/form-utils";
 import {
+  DEFAULT_LIMITS,
   claimFormSchema,
   formatINR,
   requiredApprovalCount,
@@ -30,11 +30,15 @@ import {
   type ClaimDocument,
   type ClaimFormValues,
 } from "@/lib/mcs-model";
-import { useMCS } from "@/lib/mcs-store";
+import { useRaiseClaimMutation } from "@/lib/api/claims";
+import { useApprovalLimitsQuery } from "@/lib/api/limits";
+import { ApiError } from "@/lib/api/client";
+import { applyApiFieldErrors, zodResolver } from "@/lib/form-utils";
 
 type Category = ClaimDocument["category"];
 
 const MAX_BYTES = 5 * 1024 * 1024;
+const MIN_VEHICLE_IMAGES = 2;
 const MAX_VEHICLE_IMAGES = 5;
 const MIN_CLAIM_AMOUNT = 500;
 const MAX_CLAIM_AMOUNT = 5_000_000; // ₹50,00,000
@@ -163,6 +167,7 @@ const uploadSlots: Array<{
   accept: string;
   allowed: string[];
   multiple: boolean;
+  minFiles: number;
   maxFiles: number;
   hint: string;
 }> = [
@@ -172,6 +177,7 @@ const uploadSlots: Array<{
       accept: ".pdf,.jpg,.jpeg,.png",
       allowed: DOC_TYPES,
       multiple: false,
+      minFiles: 1,
       maxFiles: 1,
       hint: "PDF, JPG or PNG · max 5 MB",
     },
@@ -181,6 +187,7 @@ const uploadSlots: Array<{
       accept: ".pdf,.jpg,.jpeg,.png",
       allowed: DOC_TYPES,
       multiple: false,
+      minFiles: 1,
       maxFiles: 1,
       hint: "PDF, JPG or PNG · max 5 MB",
     },
@@ -190,8 +197,9 @@ const uploadSlots: Array<{
       accept: ".jpg,.jpeg,.png",
       allowed: IMAGE_TYPES,
       multiple: true,
+      minFiles: MIN_VEHICLE_IMAGES,
       maxFiles: MAX_VEHICLE_IMAGES,
-      hint: `JPG or PNG · up to ${MAX_VEHICLE_IMAGES} files, 5 MB each`,
+      hint: `JPG or PNG · at least ${MIN_VEHICLE_IMAGES}, up to ${MAX_VEHICLE_IMAGES} files, 5 MB each`,
     },
   ];
 
@@ -267,13 +275,19 @@ function UploadSlot({
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-foreground">{slot.label}</span>
-        {files.length > 0 ? (
+        {files.length >= slot.minFiles ? (
           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
             <CheckCircle2 className="size-3" />
             {slot.multiple ? `${files.length}/${slot.maxFiles}` : "Attached"}
           </span>
         ) : (
-          <span className="text-[11px] text-muted-foreground">Required</span>
+          <span className="text-[11px] text-muted-foreground">
+            {slot.multiple && files.length > 0
+              ? `${files.length}/${slot.minFiles} minimum`
+              : slot.multiple
+                ? `Required (min ${slot.minFiles})`
+                : "Required"}
+          </span>
         )}
       </div>
 
@@ -400,7 +414,7 @@ function SectionBadge({ number, complete }: { number: string; complete: boolean 
 }
 
 export default function NewClaimPage() {
-  const { addClaim, limits } = useMCS();
+    const raiseClaim = useRaiseClaimMutation();
   const navigate = useNavigate();
   const lastSubmitRef = useRef<number>(0);
 
@@ -418,6 +432,7 @@ export default function NewClaimPage() {
     handleSubmit,
     watch,
     setValue,
+    setError,
     formState: { errors, isSubmitting },
   } = useForm<FormInput>({
     resolver: zodResolver<FormInput>(strictClaimSchema),
@@ -437,6 +452,7 @@ export default function NewClaimPage() {
     },
   });
 
+  const limits = useApprovalLimitsQuery().data ?? DEFAULT_LIMITS; // admin-editable limits from the server
   const watched = watch();
   const amount = Number(watched.claimAmount) || 0;
   const levels =
@@ -448,7 +464,7 @@ export default function NewClaimPage() {
   const minDate = oneYearAgoISO();
 
   const completedSlots = uploadSlots.filter(
-    (slot) => uploads[slot.category].length > 0,
+    (slot) => uploads[slot.category].length >= slot.minFiles,
   ).length;
 
   // Section completion indicators
@@ -482,7 +498,7 @@ export default function NewClaimPage() {
   ).length;
   const progressPct = Math.round(((filledFields + completedSlots) / totalSteps) * 100);
 
-  const onSubmit = (raw: FormInput) => {
+  const onSubmit = async (raw: FormInput) => {
     // Anti-spam cooldown guard
     const now = Date.now();
     if (now - lastSubmitRef.current < SUBMIT_COOLDOWN_MS) {
@@ -492,8 +508,11 @@ export default function NewClaimPage() {
 
     const missing: Partial<Record<Category, string>> = {};
     for (const slot of uploadSlots) {
-      if (!uploads[slot.category].length) {
-        missing[slot.category] = `Upload ${slot.label.toLowerCase()}`;
+      const count = uploads[slot.category].length;
+      if (count < slot.minFiles) {
+        missing[slot.category] = slot.multiple
+          ? `Upload at least ${slot.minFiles} ${slot.label.toLowerCase()}`
+          : `Upload ${slot.label.toLowerCase()}`;
       }
     }
     setUploadErrors(missing);
@@ -504,20 +523,45 @@ export default function NewClaimPage() {
 
     lastSubmitRef.current = now;
     const values = claimFormSchema.parse(raw) as ClaimFormValues;
-    const documents = uploadSlots.flatMap((slot) =>
-      uploads[slot.category].map((file) => ({
-        name: file.name,
-        type: file.type,
-        size: file.size,
-        category: slot.category,
-        file,
-      })),
-    );
-    const claim = addClaim(values, documents);
-    toast.success(`Claim ${claim.id} submitted`, {
-      description: `Approval route: ${requiredApprovalLabel(claim.requiredApprovalCount)}`,
-    });
-    void navigate(`/claims/${claim.id}`);
+    const dl = uploads["Driving Licence"][0];
+    const rc = uploads["RC Document"][0];
+    if (!dl || !rc) return;
+
+    try {
+      const claim = await raiseClaim.mutateAsync({
+        values,
+        files: { dl, rc, vehicleImages: uploads["Vehicle Image"] },
+      });
+      toast.success(`Claim ${claim.id} submitted`, {
+        description: `Approval route: ${requiredApprovalLabel(claim.requiredApprovalCount)}`,
+      });
+      void navigate(`/claims/${claim.id}`);
+    } catch (error) {
+      lastSubmitRef.current = 0; // allow an immediate retry after a failure
+      applyApiFieldErrors<FormInput>(error, setError, {
+        vehicleNumber: "vehicleNo",
+        rcNumber: "rcNo",
+        personName: "ownerName",
+        contactNumber: "contact",
+        email: "email",
+        dlNumber: "dlNo",
+        policyNumber: "policyNo",
+        incidentDate: "incidentDate",
+        incidentDetails: "incidentDetails",
+        incidentLocation: "incidentLocation",
+        claimAmount: "claimAmount",
+      });
+      if (error instanceof ApiError) {
+        const fileErrors: Partial<Record<Category, string>> = {};
+        if (error.fieldErrors.dl) fileErrors["Driving Licence"] = error.fieldErrors.dl;
+        if (error.fieldErrors.rc) fileErrors["RC Document"] = error.fieldErrors.rc;
+        if (error.fieldErrors.vehicleImages) fileErrors["Vehicle Image"] = error.fieldErrors.vehicleImages;
+        if (Object.keys(fileErrors).length) setUploadErrors(fileErrors);
+        toast.error(error.status === 400 ? "Please fix the highlighted fields" : error.message);
+      } else {
+        toast.error("Could not submit the claim");
+      }
+    }
   };
 
   return (
